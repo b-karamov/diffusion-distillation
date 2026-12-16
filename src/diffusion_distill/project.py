@@ -36,14 +36,14 @@ def configure_cache(root):
     return root
 
 
-def prepare(root, count: int = 10000) -> dict:
-    root = configure_cache(root)
-    from huggingface_hub import snapshot_download, hf_hub_download
-    from torchvision.datasets import CIFAR10
-    from torchvision.datasets.utils import check_integrity
+def model_snapshot(root, model):
+    """Веса и конфигурация учителя для генерации и обучения."""
+    from huggingface_hub import snapshot_download
 
-    model = json.loads((root / "configs/model.json").read_text())
-    print(f"Model: {model['model_id']}, revision: {model['revision']}", flush=True)
+    files = ("config.json", "scheduler_config.json", model["weights_file"])
+    bundled = root / "weights"
+    if all((bundled / name).is_file() for name in files):
+        return bundled
     previous_path = root / "artifacts" / "prepare.json"
     previous = json.loads(previous_path.read_text()) if previous_path.exists() else {}
     snapshot_relative = previous.get("snapshot_relative")
@@ -51,25 +51,28 @@ def prepare(root, count: int = 10000) -> dict:
     if (
         candidate is not None
         and previous.get("model", {}).get("revision") == model["revision"]
-        and all(
-            (candidate / name).exists()
-            for name in ("config.json", "scheduler_config.json", model["weights_file"])
-        )
+        and all((candidate / name).is_file() for name in files)
     ):
-        snapshot = str(candidate)
-    else:
-        snapshot = snapshot_download(
+        return candidate
+    return Path(
+        snapshot_download(
             model["model_id"],
             revision=model["revision"],
-            allow_patterns=[
-                "config.json",
-                "scheduler_config.json",
-                "model_index.json",
-                "README.md",
-                model["weights_file"],
-            ],
+            allow_patterns=list(files),
             cache_dir=root / ".cache" / "huggingface",
         )
+    )
+
+
+def prepare(root, count: int = 10000) -> dict:
+    root = configure_cache(root)
+    from huggingface_hub import hf_hub_download
+    from torchvision.datasets import CIFAR10
+    from torchvision.datasets.utils import check_integrity
+
+    model = json.loads((root / "configs/model.json").read_text())
+    print(f"Model: {model['model_id']}, revision: {model['revision']}", flush=True)
+    snapshot = model_snapshot(root, model)
     print("Dataset: CIFAR-10 train", flush=True)
     dataset_spec = root / "configs" / "dataset.json"
     if dataset_spec.exists():
@@ -130,22 +133,14 @@ def prepare(root, count: int = 10000) -> dict:
     return manifest
 
 
-def load_teacher(root, device="cpu"):
-    root = configure_cache(root)
+def load_unet(snapshot, device):
     from diffusers import DDPMScheduler, UNet2DModel
 
-    manifest = json.loads((root / "artifacts" / "prepare.json").read_text())
-    snapshot = root / manifest["snapshot_relative"]
-    if (
-        sha256_file(snapshot / manifest["model"]["weights_file"])
-        != manifest["weights_sha256"]
-    ):
-        raise ValueError("teacher checkpoint hash mismatch")
     teacher = (
         UNet2DModel.from_pretrained(
             str(snapshot),
             local_files_only=True,
-            use_safetensors=manifest["model"]["weights_file"].endswith(".safetensors"),
+            use_safetensors=True,
             low_cpu_mem_usage=False,
         )
         .to(device=device, dtype=torch.float32)
@@ -153,6 +148,19 @@ def load_teacher(root, device="cpu"):
         .requires_grad_(False)
     )
     scheduler = DDPMScheduler.from_pretrained(str(snapshot), local_files_only=True)
+    return teacher, DDIMSchedule(scheduler.alphas_cumprod), scheduler
+
+
+def load_teacher(root, device="cpu"):
+    root = configure_cache(root)
+    manifest = json.loads((root / "artifacts" / "prepare.json").read_text())
+    snapshot = root / manifest["snapshot_relative"]
+    if (
+        sha256_file(snapshot / manifest["model"]["weights_file"])
+        != manifest["weights_sha256"]
+    ):
+        raise ValueError("teacher checkpoint hash mismatch")
+    teacher, schedule, scheduler = load_unet(snapshot, device)
     manifest["architecture"] = {
         "config": dict(teacher.config),
         "parameters": sum(p.numel() for p in teacher.parameters()),
@@ -160,7 +168,7 @@ def load_teacher(root, device="cpu"):
         "teacher_trainable": 0,
     }
     write_json(root / "artifacts" / "architecture.json", manifest["architecture"])
-    return teacher, DDIMSchedule(scheduler.alphas_cumprod), scheduler, manifest
+    return teacher, schedule, scheduler, manifest
 
 
 def load_noise(root, manifest):

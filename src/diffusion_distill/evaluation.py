@@ -1,6 +1,7 @@
 """Генерация изображений, измерение времени и расчёт Clean-FID."""
 
 import json
+import shutil
 import statistics
 import time
 from pathlib import Path
@@ -30,6 +31,7 @@ def generate_images(
     batch_size=32,
     device="cpu",
     identity=None,
+    prefix_dir=None,
 ):
     if batch_size < 1 or len(latents) < 1:
         raise ValueError("positive batch and sample counts required")
@@ -49,6 +51,28 @@ def generate_images(
         "dtype": str(latents.dtype),
         "environment": environment(device),
     }
+    if not path.exists() and prefix_dir is not None:
+        # Расширяем выборку только при совпадении модели и всего префикса шумов.
+        source = Path(prefix_dir)
+        previous = json.loads((source / "generation.json").read_text())
+        n = previous["completed_count"]
+        expected = dict(
+            run_identity, count=n, latents_hash=state_hash({"latents": latents[:n]})
+        )
+        if not (
+            0 < n < len(latents)
+            and previous["identity"] == expected
+            and previous["nfe_per_image"] == len(grid) - 1
+        ):
+            raise ValueError(f"{source}: несовместимая исходная серия")
+        validate_images(source / "images", n)
+        if any(folder.iterdir()):
+            raise ValueError(f"{folder}: отсутствует описание генерации")
+        for i in range(n):
+            shutil.copyfile(source / "images" / f"{i:06d}.png", folder / f"{i:06d}.png")
+        shutil.copyfile(source / "grid.png", output_dir / "grid.png")
+        write_json(path, {**previous, "identity": run_identity, "prefix_count": n})
+        print(f"Перенесено {n} проверенных генераций из {source}", flush=True)
     if path.exists():
         result = json.loads(path.read_text())
         if result["identity"] != run_identity:
@@ -71,6 +95,7 @@ def generate_images(
             "sampling_seconds": 0.0,
         }
         write_json(path, result)
+    offset = result.get("prefix_count", 0)
     for start in range(result["completed_count"], len(latents), batch_size):
         noise = latents[start : start + batch_size].to(device)
         synchronize(device)
@@ -89,8 +114,8 @@ def generate_images(
         )
         write_json(path, result)
         if (
-            start == 0
-            or result["completed_count"] % (10 * batch_size) == 0
+            start == offset
+            or (result["completed_count"] - offset) % (10 * batch_size) == 0
             or result["completed_count"] == len(latents)
         ):
             print(

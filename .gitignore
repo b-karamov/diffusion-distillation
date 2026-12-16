@@ -8,10 +8,16 @@
 !/configs/model.json
 !/configs/dataset.json
 !/configs/metric_assets.json
-!/stage1.ipynb
+!/stage2.ipynb
+!/train.py
+!/inference.py
 !/results/metrics.csv
 !/results/metrics.json
 !/results/samples.png
+!/results/stage2/*.csv
+/results/stage2/metrics_5000.csv
+!/results/stage2/metrics.json
+!/results/stage2/*.png
 
 # PDF хранятся локально.
 *.pdf
