@@ -8,6 +8,7 @@
 !/configs/model.json
 !/configs/dataset.json
 !/configs/metric_assets.json
+!/stage1.ipynb
 !/stage2.ipynb
 !/train.py
 !/inference.py
